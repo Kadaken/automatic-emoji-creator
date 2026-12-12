@@ -1,0 +1,133 @@
+name: Verify and Build Automatic Emoji Creator
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check BuildEmojiTool.ps1
+        shell: powershell
+        run: |
+          $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\BuildEmojiTool.ps1", [ref]$null, [ref]$errs) | Out-Null
+          if ($errs -and $errs.Count -gt 0) {
+            $errs | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host "BuildEmojiTool.ps1 syntax OK"
+
+      - name: Package AutomaticEmojiCreator.zip and extract payloads
+        shell: powershell
+        run: |
+          & "$PWD\BuildEmojiTool.ps1" -PackageOnly
+          $desk = [Environment]::GetFolderPath('Desktop')
+          $zipPath = Join-Path $desk 'AutomaticEmojiCreator.zip'
+          if (-not (Test-Path $zipPath)) { throw "Missing $zipPath" }
+          Copy-Item $zipPath "$PWD\AutomaticEmojiCreator.zip"
+
+          $extDir = Join-Path $env:TEMP 'EmojiVerify'
+          if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force }
+          Expand-Archive -Path $zipPath -DestinationPath $extDir -Force
+          $bat = Join-Path $extDir 'Install-AutomaticEmojiCreator.bat'
+          if (-not (Test-Path $bat)) { throw "Missing Install-AutomaticEmojiCreator.bat" }
+
+          $lines = [IO.File]::ReadAllLines($bat)
+          $i1 = [Array]::IndexOf($lines, '::PAYLOAD_MAIN::')
+          $i2 = [Array]::IndexOf($lines, '::PAYLOAD_RENAMER::')
+          $i3 = [Array]::IndexOf($lines, '::PAYLOAD_SETUP::')
+          [IO.File]::WriteAllBytes((Join-Path $extDir 'Convert-Emoji.ps1'), [Convert]::FromBase64String($lines[$i1 + 1]))
+          [IO.File]::WriteAllBytes((Join-Path $extDir 'Batch-RenameFolder.ps1'), [Convert]::FromBase64String($lines[$i2 + 1]))
+          [IO.File]::WriteAllBytes((Join-Path $extDir 'Setup.ps1'), [Convert]::FromBase64String($lines[$i3 + 1]))
+
+          foreach ($f in @('Convert-Emoji.ps1', 'Batch-RenameFolder.ps1', 'Setup.ps1')) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $extDir $f), [ref]$null, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error "$f : $($_.Message)" }
+              exit 1
+            }
+            Write-Host "$f syntax OK"
+          }
+
+      - name: Test image rendering and platform size/dimension limits
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $extDir = Join-Path $env:TEMP 'EmojiVerify'
+          $srcText = [IO.File]::ReadAllText((Join-Path $extDir 'Convert-Emoji.ps1'))
+          $cutIdx = $srcText.IndexOf('$script:PendingFiles = @()')
+          if ($cutIdx -lt 0) { throw "Could not locate UI entry point in Convert-Emoji.ps1" }
+          $libText = $srcText.Substring(0, $cutIdx)
+          $libPath = Join-Path $extDir 'Convert-Lib.ps1'
+          [IO.File]::WriteAllText($libPath, $libText)
+          . $libPath
+
+          $testOut = Join-Path $extDir 'TestOut'
+          New-Item -ItemType Directory -Force -Path $testOut | Out-Null
+
+          # 1. Transparent PNG test
+          $bmpPng = New-Object System.Drawing.Bitmap(200, 200, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+          $g = [System.Drawing.Graphics]::FromImage($bmpPng)
+          $g.Clear([System.Drawing.Color]::Transparent)
+          $g.FillEllipse([System.Drawing.Brushes]::DodgerBlue, 30, 30, 140, 140)
+          $g.Dispose()
+
+          # 2. High-entropy opaque image test (exercises MaxBytes cap)
+          $bmpOpaque = New-Object System.Drawing.Bitmap(256, 256, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+          $rng = New-Object System.Random(42)
+          for ($y = 0; $y -lt 256; $y++) {
+            for ($x = 0; $x -lt 256; $x++) {
+              $bmpOpaque.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(255, $rng.Next(256), $rng.Next(256), $rng.Next(256)))
+            }
+          }
+
+          foreach ($plat in $PlatformSpecs.Keys) {
+            $spec = $PlatformSpecs[$plat]
+            $safePlat = $plat -replace '\s+', '_'
+
+            $out1 = Save-OptimizedEmoji -SourceBmp $bmpPng -BaseDestPathNoExt (Join-Path $testOut "${safePlat}_trans") -Spec $spec -HasAlpha $true
+            $img1 = [System.Drawing.Image]::FromFile($out1)
+            $len1 = (Get-Item $out1).Length
+            if ($img1.Width -ne $img1.Height -or $img1.Width -lt $spec.MinSize -or $img1.Width -gt $spec.Size) {
+              throw "$plat transparent dimension mismatch: $($img1.Width)x$($img1.Height)"
+            }
+            if ($spec.MaxBytes -gt 0 -and $len1 -gt $spec.MaxBytes) {
+              throw "$plat transparent size exceeded: $len1 > $($spec.MaxBytes)"
+            }
+            $img1.Dispose()
+
+            $out2 = Save-OptimizedEmoji -SourceBmp $bmpOpaque -BaseDestPathNoExt (Join-Path $testOut "${safePlat}_opaque") -Spec $spec -HasAlpha $false
+            $img2 = [System.Drawing.Image]::FromFile($out2)
+            $len2 = (Get-Item $out2).Length
+            if ($img2.Width -ne $img2.Height -or $img2.Width -lt $spec.MinSize -or $img2.Width -gt $spec.Size) {
+              throw "$plat opaque dimension mismatch: $($img2.Width)x$($img2.Height)"
+            }
+            if ($spec.MaxBytes -gt 0 -and $len2 -gt $spec.MaxBytes) {
+              throw "$plat opaque size exceeded: $len2 > $($spec.MaxBytes)"
+            }
+            $img2.Dispose()
+            Write-Host "PASS ${plat}: trans=$len1 B, opaque=$len2 B ($([IO.Path]::GetFileName($out2)))"
+          }
+
+          $bmpPng.Dispose()
+          $bmpOpaque.Dispose()
+
+          if ((Clean-Token -Text "a" -NamingMode "discord") -ne "a_1") { throw "Discord naming rule failed" }
+          if ((Clean-Token -Text "ab" -NamingMode "youtube") -ne "ab1") { throw "YouTube min-length rule failed" }
+          if ((Clean-Token -Text "abcdefghijklm" -NamingMode "youtube").Length -ne 10) { throw "YouTube max-length rule failed" }
+          if (-not (Test-IsRandomId -RawBaseName "Gemini_Generated_Image_abc123def")) { throw "Random ID test failed" }
+          Write-Host "All platform & naming assertions passed!"
+
+      - name: Upload AutomaticEmojiCreator.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutomaticEmojiCreator
+          path: AutomaticEmojiCreator.zip
